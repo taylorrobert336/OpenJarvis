@@ -1,0 +1,358 @@
+"""Apple Mail connector — read-only access to a mail account via AppleScript.
+
+Built for accounts that cannot be reached over IMAP/OAuth (for example a
+work Exchange account with basic auth disabled) but that are already set up in
+macOS Mail.  The connector shells out to ``osascript`` and only ever *reads*:
+it never sends, replies, moves, deletes, flags, or changes read status.
+
+Requires macOS, Mail.app running, and Automation permission for the terminal /
+app to control Mail (System Settings → Privacy & Security → Automation).
+
+Performance notes
+-----------------
+Mail.app answers AppleScript slowly on large mailboxes (roughly one second per
+message header) and handles one request at a time.  To avoid freezing Mail the
+connector fetches headers in small chunks, reads bodies in small batches, and
+bounds every call with a timeout.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from typing import Iterator, List, Optional, Tuple
+
+from openjarvis.connectors._stubs import BaseConnector, Document, SyncStatus
+from openjarvis.core.registry import ConnectorRegistry
+
+_FIELD_SEP = "\x1f"  # ASCII unit separator
+_RECORD_SEP = "\x1e"  # ASCII record separator
+
+_HEADER_CHUNK = 25  # messages per header call
+_BODY_BATCH = 5  # bodies per call
+_APPLESCRIPT_TIMEOUT = 50  # seconds, enforced inside AppleScript
+_SUBPROCESS_TIMEOUT = 58  # seconds, enforced by subprocess (must exceed the above)
+_MAX_BODY_CHARS = 4000
+
+# Mailbox / account names are interpolated into AppleScript string literals.
+_SAFE_NAME = re.compile(r"^[^\"\\\x00-\x1f]+$")
+
+# Subjects that look like one-time codes are skipped rather than stored.
+_CODE_SUBJECT = re.compile(
+    r"(verification|security|one[- ]time|login|sign[- ]in|passcode).{0,30}code",
+    re.IGNORECASE,
+)
+
+_HEADER_SCRIPT = """
+set boxName to "{mailbox}"
+set s to {start}
+set e to {end}
+set fs to (character id 31)
+set rs to (character id 30)
+set out to ""
+with timeout of {timeout} seconds
+    tell application "Mail"
+        set mb to mailbox boxName of account "{account}"
+        set total to count of messages of mb
+        if total < e then set e to total
+        if total < s then return ""
+        set {{ids, dts, rds, snd, sbj}} to {{id, date received, read status, sender, subject}} of messages s thru e of mb
+    end tell
+end timeout
+repeat with i from 1 to (count of ids)
+    set out to out & (s + i - 1) & fs & (item i of ids) & fs & ((item i of dts) as «class isot» as string) & fs & (item i of rds) & fs & (item i of snd) & fs & (item i of sbj) & rs
+end repeat
+return out
+"""  # noqa: E501
+
+_BODY_SCRIPT = """
+set boxName to "{mailbox}"
+set wanted to {pairs}
+set maxChars to {max_chars}
+set fs to (character id 31)
+set rs to (character id 30)
+set out to ""
+with timeout of {timeout} seconds
+    tell application "Mail"
+        set mb to mailbox boxName of account "{account}"
+        repeat with p in wanted
+            set pos to item 1 of p
+            set wantID to item 2 of p
+            try
+                set m to message pos of mb
+                if (id of m) is not wantID then set m to (first message of mb whose id is wantID)
+                set c to content of m
+                if (length of c) > maxChars then set c to (text 1 thru maxChars of c)
+                set out to out & wantID & fs & c & rs
+            on error
+                set out to out & wantID & fs & "" & rs
+            end try
+        end repeat
+    end tell
+end timeout
+return out
+"""  # noqa: E501
+
+
+class AppleMailError(RuntimeError):
+    """Raised when Mail.app cannot be queried."""
+
+
+def _validate_name(label: str, value: str) -> str:
+    if not value or not _SAFE_NAME.match(value):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _run_osascript(script: str) -> str:
+    """Run an AppleScript and return stdout, raising :class:`AppleMailError`."""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AppleMailError(
+            "Apple Mail did not respond in time. Mail may be syncing; "
+            "wait a few minutes and try again."
+        ) from exc
+    except FileNotFoundError as exc:
+        raise AppleMailError("osascript not found (macOS only)") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "-1743" in err or "not allowed" in err.lower():
+            raise AppleMailError(
+                "macOS blocked access to Mail. Allow it in System Settings → "
+                "Privacy & Security → Automation."
+            )
+        raise AppleMailError(err or "osascript failed")
+    return proc.stdout.rstrip("\n")
+
+
+def _parse_timestamp(raw: str) -> datetime:
+    """Parse Mail's local ISO timestamp (no tz) into an aware datetime."""
+    try:
+        return datetime.fromisoformat(raw.strip()).astimezone()
+    except ValueError:
+        return datetime.now(tz=timezone.utc)
+
+
+def _parse_headers(raw: str) -> List[dict]:
+    rows: List[dict] = []
+    for record in raw.split(_RECORD_SEP):
+        record = record.strip("\n")
+        if not record:
+            continue
+        parts = record.split(_FIELD_SEP)
+        if len(parts) < 6:
+            continue
+        try:
+            rows.append(
+                {
+                    "pos": int(parts[0]),
+                    "id": int(parts[1]),
+                    "received": _parse_timestamp(parts[2]),
+                    "read": parts[3].strip().lower() == "true",
+                    "sender": parts[4],
+                    "subject": parts[5],
+                }
+            )
+        except ValueError:
+            continue
+    return rows
+
+
+def _parse_bodies(raw: str) -> dict:
+    bodies: dict = {}
+    for record in raw.split(_RECORD_SEP):
+        record = record.strip("\n")
+        if not record:
+            continue
+        msg_id, _, body = record.partition(_FIELD_SEP)
+        try:
+            bodies[int(msg_id)] = body
+        except ValueError:
+            continue
+    return bodies
+
+
+@ConnectorRegistry.register("apple_mail")
+class AppleMailConnector(BaseConnector):
+    """Read-only connector for a macOS Mail.app account (default: Exchange).
+
+    Parameters
+    ----------
+    account:
+        Mail.app account name (default ``"Exchange"``).
+    mailbox:
+        Mailbox to read (default ``"Inbox"``).
+    max_messages:
+        Maximum headers to fetch per sync (newest first).
+    max_bodies:
+        Maximum message bodies to read per sync; the rest are indexed by
+        subject and sender only.  Bodies are the slow part.
+    """
+
+    connector_id = "apple_mail"
+    display_name = "Apple Mail (Exchange)"
+    auth_type = "local"
+
+    def __init__(
+        self,
+        account: str = "Exchange",
+        mailbox: str = "Inbox",
+        *,
+        max_messages: int = 50,
+        max_bodies: int = 20,
+    ) -> None:
+        self._account = _validate_name("account", account)
+        self._mailbox = _validate_name("mailbox", mailbox)
+        self._max_messages = max(1, max_messages)
+        self._max_bodies = max(0, max_bodies)
+        self._items_synced = 0
+        self._items_total = 0
+        self._last_sync: Optional[datetime] = None
+        self._cursor: Optional[str] = None
+        self._error: Optional[str] = None
+
+    # ------------------------------------------------------------------
+    # BaseConnector interface
+    # ------------------------------------------------------------------
+
+    def is_connected(self) -> bool:
+        """True on macOS (Mail access is verified at sync time)."""
+        return sys.platform == "darwin"
+
+    def disconnect(self) -> None:
+        self._cursor = None
+
+    def _fetch_headers(self, start: int, end: int) -> List[dict]:
+        script = _HEADER_SCRIPT.format(
+            mailbox=self._mailbox,
+            account=self._account,
+            start=start,
+            end=end,
+            timeout=_APPLESCRIPT_TIMEOUT,
+        )
+        return _parse_headers(_run_osascript(script))
+
+    def _fetch_bodies(self, pairs: List[Tuple[int, int]]) -> dict:
+        literal = "{" + ", ".join(f"{{{p}, {i}}}" for p, i in pairs) + "}"
+        script = _BODY_SCRIPT.format(
+            mailbox=self._mailbox,
+            account=self._account,
+            pairs=literal,
+            max_chars=_MAX_BODY_CHARS,
+            timeout=_APPLESCRIPT_TIMEOUT,
+        )
+        return _parse_bodies(_run_osascript(script))
+
+    def sync(
+        self,
+        *,
+        since: Optional[datetime] = None,
+        cursor: Optional[str] = None,
+    ) -> Iterator[Document]:
+        """Yield recent messages, newest first.
+
+        Parameters
+        ----------
+        since:
+            Stop once messages are older than this datetime.
+        cursor:
+            A previous message id; stop when it is reached (Mail ids increase).
+        """
+        self._error = None
+        if not self.is_connected():
+            return
+
+        since_utc = None
+        if since is not None:
+            since_utc = since if since.tzinfo else since.astimezone()
+        last_seen_id = None
+        if cursor:
+            try:
+                last_seen_id = int(cursor)
+            except ValueError:
+                last_seen_id = None
+
+        # 1) Headers, in small chunks, newest first.
+        selected: List[dict] = []
+        pos = 1
+        done = False
+        try:
+            while not done and len(selected) < self._max_messages:
+                end = pos + _HEADER_CHUNK - 1
+                chunk = self._fetch_headers(pos, end)
+                if not chunk:
+                    break
+                for row in chunk:
+                    if last_seen_id is not None and row["id"] <= last_seen_id:
+                        done = True
+                        break
+                    if since_utc is not None and row["received"] < since_utc:
+                        done = True
+                        break
+                    selected.append(row)
+                    if len(selected) >= self._max_messages:
+                        done = True
+                        break
+                pos = end + 1
+
+            # 2) Bodies for the newest few, in small batches.
+            bodies: dict = {}
+            body_rows = [
+                (r["pos"], r["id"])
+                for r in selected[: self._max_bodies]
+                if not _CODE_SUBJECT.search(r["subject"])
+            ]
+            for i in range(0, len(body_rows), _BODY_BATCH):
+                bodies.update(self._fetch_bodies(body_rows[i : i + _BODY_BATCH]))
+        except AppleMailError as exc:
+            self._error = str(exc)
+            # Fall through: still yield whatever headers were collected.
+            bodies = {}
+
+        self._items_total = len(selected)
+        synced = 0
+        max_id = int(cursor) if cursor and cursor.isdigit() else 0
+        for row in selected:
+            if _CODE_SUBJECT.search(row["subject"]):
+                continue
+            body = bodies.get(row["id"], "")
+            content = body or row["subject"]
+            max_id = max(max_id, row["id"])
+            synced += 1
+            yield Document(
+                doc_id=f"apple_mail:{row['id']}",
+                source="apple_mail",
+                doc_type="email",
+                content=content,
+                title=row["subject"],
+                author=row["sender"],
+                timestamp=row["received"],
+                metadata={
+                    "account": self._account,
+                    "mailbox": self._mailbox,
+                    "read": row["read"],
+                },
+            )
+
+        self._items_synced = synced
+        self._last_sync = datetime.now(tz=timezone.utc)
+        if max_id:
+            self._cursor = str(max_id)
+
+    def sync_status(self) -> SyncStatus:
+        return SyncStatus(
+            state="error" if self._error else "idle",
+            items_synced=self._items_synced,
+            items_total=self._items_total,
+            last_sync=self._last_sync,
+            cursor=self._cursor,
+            error=self._error,
+        )

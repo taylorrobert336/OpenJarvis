@@ -415,6 +415,27 @@ export const SOURCE_CATALOG: ConnectorMeta[] = [
     ],
   },
   {
+    connector_id: 'apple_mail',
+    display_name: 'Apple Mail (Exchange)',
+    auth_type: 'local',
+    category: 'communication',
+    icon: 'Mail',
+    color: 'text-sky-400',
+    description: 'Read-only access to a work Exchange account already set up in macOS Mail',
+    unitLabel: 'emails',
+    steps: [
+      {
+        label: 'Make sure the account is set up in the Mail app and Mail is open',
+      },
+      {
+        label: 'Open the Apple menu () → System Settings → Privacy & Security → Automation, and allow your terminal (or OpenJarvis.app) to control Mail. macOS also asks the first time a sync runs',
+      },
+      {
+        label: 'No credentials needed. The connector only reads mail — it never sends, moves, deletes, or changes read status',
+      },
+    ],
+  },
+  {
     connector_id: 'apple_notes',
     display_name: 'Apple Notes',
     auth_type: 'local',

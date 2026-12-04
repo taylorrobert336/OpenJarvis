@@ -29,6 +29,7 @@ _SECTION_ORDER: List[tuple] = [
             "imessage",
             "whatsapp",
             "outlook",
+            "apple_mail",
             "notion",
             "github_notifications",
         },
@@ -334,6 +335,14 @@ def _format_news_rss(doc: Document) -> str:
     return line
 
 
+def _format_apple_mail(doc: Document) -> str:
+    """Format an Apple Mail (Exchange) email document."""
+    sender = doc.author or "Unknown"
+    subject = doc.title or "(no subject)"
+    ago = _time_ago(doc.timestamp)
+    return f'[exchange] From: {sender} — "{subject}" ({ago})'
+
+
 # Map connector IDs to their formatting functions
 _FORMATTERS: Dict[str, Any] = {
     "oura": _format_oura,
@@ -346,6 +355,7 @@ _FORMATTERS: Dict[str, Any] = {
     "imessage": _format_imessage,
     "whatsapp": _format_whatsapp,
     "outlook": _format_outlook,
+    "apple_mail": _format_apple_mail,
     "notion": _format_notion,
     "gcalendar": _format_gcalendar,
     "weather": _format_weather,
