@@ -38,7 +38,7 @@ def darwin(monkeypatch):
 def _fake_mail(messages, calls):
     """Build a fake ``_run_osascript`` backed by an in-memory mailbox."""
 
-    def run(script: str) -> str:
+    def run(script: str, timeout: float = 0) -> str:
         calls.append(script)
         if "date received" in script:
             s = int(re.search(r"set s to (\d+)", script).group(1))
@@ -162,16 +162,69 @@ def test_one_time_code_subjects_skipped(darwin, monkeypatch):
     assert all("{1, 1000}" not in c for c in body_calls)
 
 
-def test_error_reported_in_status_not_raised(darwin, monkeypatch):
-    def boom(script):
+def test_error_with_no_mail_is_raised_and_reported(darwin, monkeypatch):
+    """A failure that yields nothing must not look like an empty inbox."""
+
+    def boom(script, timeout=0):
         raise am.AppleMailError("Mail is busy")
 
     monkeypatch.setattr(am, "_run_osascript", boom)
     conn = AppleMailConnector()
-    assert list(conn.sync()) == []
+    with pytest.raises(am.AppleMailError, match="Mail is busy"):
+        list(conn.sync())
     status = conn.sync_status()
     assert status.state == "error"
     assert "Mail is busy" in status.error
+
+
+def test_partial_results_kept_when_bodies_fail(darwin, monkeypatch):
+    msgs = _msgs(3)
+    good = _fake_mail(msgs, [])
+
+    def flaky(script, timeout=0):
+        if "content of m" in script:
+            raise am.AppleMailError("Mail is busy")
+        return good(script)
+
+    monkeypatch.setattr(am, "_run_osascript", flaky)
+    conn = AppleMailConnector()
+    docs = list(conn.sync())
+    assert len(docs) == 3
+    assert docs[0].content == docs[0].title  # subject-only fallback
+    assert conn.sync_status().state == "error"
+
+
+def test_time_budget_stops_fetching_and_returns_what_it_has(darwin, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(am.time, "monotonic", lambda: clock["t"])
+    inner = _fake_mail(_msgs(100), [])
+
+    def slow(script, timeout=0):
+        clock["t"] += 20.0  # every Mail call "takes" 20 s
+        return inner(script)
+
+    monkeypatch.setattr(am, "_run_osascript", slow)
+    conn = AppleMailConnector(max_messages=100, max_bodies=0, time_budget=45)
+    docs = list(conn.sync())
+    # Two header calls fit in 45 s (25 each); a third would not.
+    assert len(docs) == 50
+    assert clock["t"] <= 45
+
+
+def test_bodies_skipped_when_little_time_left(darwin, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(am.time, "monotonic", lambda: clock["t"])
+    calls: list = []
+    inner = _fake_mail(_msgs(10), calls)
+
+    def slow(script, timeout=0):
+        clock["t"] += 30.0
+        return inner(script)
+
+    monkeypatch.setattr(am, "_run_osascript", slow)
+    docs = list(AppleMailConnector(max_bodies=5, time_budget=45).sync())
+    assert len(docs) == 10
+    assert not [c for c in calls if "content of m" in c]
 
 
 def test_run_osascript_timeout(monkeypatch):

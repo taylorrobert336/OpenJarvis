@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Iterator, List, Optional, Tuple
 
@@ -32,8 +33,12 @@ _RECORD_SEP = "\x1e"  # ASCII record separator
 
 _HEADER_CHUNK = 25  # messages per header call
 _BODY_BATCH = 5  # bodies per call
-_APPLESCRIPT_TIMEOUT = 50  # seconds, enforced inside AppleScript
-_SUBPROCESS_TIMEOUT = 58  # seconds, enforced by subprocess (must exceed the above)
+_APPLESCRIPT_TIMEOUT = 50  # max seconds per call, enforced inside AppleScript
+_SUBPROCESS_TIMEOUT = 58  # max seconds per call, enforced by subprocess
+# The digest tool is killed after 60 s, so a whole sync must finish well before.
+_TIME_BUDGET = 45.0
+_MIN_CALL_SECONDS = 8  # do not start a Mail call with less time than this left
+_MIN_BODY_SECONDS = 20  # bodies are slow; skip them when less time than this
 _MAX_BODY_CHARS = 4000
 
 # Mailbox / account names are interpolated into AppleScript string literals.
@@ -106,14 +111,14 @@ def _validate_name(label: str, value: str) -> str:
     return value
 
 
-def _run_osascript(script: str) -> str:
+def _run_osascript(script: str, timeout: float = _SUBPROCESS_TIMEOUT) -> str:
     """Run an AppleScript and return stdout, raising :class:`AppleMailError`."""
     try:
         proc = subprocess.run(
             ["osascript", "-e", script],
             capture_output=True,
             text=True,
-            timeout=_SUBPROCESS_TIMEOUT,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise AppleMailError(
@@ -195,6 +200,10 @@ class AppleMailConnector(BaseConnector):
     max_bodies:
         Maximum message bodies to read per sync; the rest are indexed by
         subject and sender only.  Bodies are the slow part.
+    time_budget:
+        Seconds a whole sync may take.  Mail is slow and the digest tool is
+        killed after 60 s, so the connector stops fetching when the budget is
+        used up and returns what it has.
     """
 
     connector_id = "apple_mail"
@@ -206,13 +215,15 @@ class AppleMailConnector(BaseConnector):
         account: str = "Exchange",
         mailbox: str = "Inbox",
         *,
-        max_messages: int = 50,
-        max_bodies: int = 20,
+        max_messages: int = 25,
+        max_bodies: int = 5,
+        time_budget: float = _TIME_BUDGET,
     ) -> None:
         self._account = _validate_name("account", account)
         self._mailbox = _validate_name("mailbox", mailbox)
         self._max_messages = max(1, max_messages)
         self._max_bodies = max(0, max_bodies)
+        self._time_budget = max(float(_MIN_CALL_SECONDS), float(time_budget))
         self._items_synced = 0
         self._items_total = 0
         self._last_sync: Optional[datetime] = None
@@ -230,26 +241,26 @@ class AppleMailConnector(BaseConnector):
     def disconnect(self) -> None:
         self._cursor = None
 
-    def _fetch_headers(self, start: int, end: int) -> List[dict]:
+    def _fetch_headers(self, start: int, end: int, limit: float) -> List[dict]:
         script = _HEADER_SCRIPT.format(
             mailbox=self._mailbox,
             account=self._account,
             start=start,
             end=end,
-            timeout=_APPLESCRIPT_TIMEOUT,
+            timeout=int(min(_APPLESCRIPT_TIMEOUT, limit)),
         )
-        return _parse_headers(_run_osascript(script))
+        return _parse_headers(_run_osascript(script, timeout=limit + 4))
 
-    def _fetch_bodies(self, pairs: List[Tuple[int, int]]) -> dict:
+    def _fetch_bodies(self, pairs: List[Tuple[int, int]], limit: float) -> dict:
         literal = "{" + ", ".join(f"{{{p}, {i}}}" for p, i in pairs) + "}"
         script = _BODY_SCRIPT.format(
             mailbox=self._mailbox,
             account=self._account,
             pairs=literal,
             max_chars=_MAX_BODY_CHARS,
-            timeout=_APPLESCRIPT_TIMEOUT,
+            timeout=int(min(_APPLESCRIPT_TIMEOUT, limit)),
         )
-        return _parse_bodies(_run_osascript(script))
+        return _parse_bodies(_run_osascript(script, timeout=limit + 4))
 
     def sync(
         self,
@@ -269,6 +280,10 @@ class AppleMailConnector(BaseConnector):
         self._error = None
         if not self.is_connected():
             return
+        started = time.monotonic()
+
+        def remaining() -> float:
+            return self._time_budget - (time.monotonic() - started)
 
         since_utc = None
         if since is not None:
@@ -286,8 +301,10 @@ class AppleMailConnector(BaseConnector):
         done = False
         try:
             while not done and len(selected) < self._max_messages:
+                if remaining() < _MIN_CALL_SECONDS:
+                    break
                 end = pos + _HEADER_CHUNK - 1
-                chunk = self._fetch_headers(pos, end)
+                chunk = self._fetch_headers(pos, end, remaining())
                 if not chunk:
                     break
                 for row in chunk:
@@ -311,11 +328,18 @@ class AppleMailConnector(BaseConnector):
                 if not _CODE_SUBJECT.search(r["subject"])
             ]
             for i in range(0, len(body_rows), _BODY_BATCH):
-                bodies.update(self._fetch_bodies(body_rows[i : i + _BODY_BATCH]))
+                if remaining() < _MIN_BODY_SECONDS:
+                    break  # out of time: the rest are indexed by subject only
+                batch = body_rows[i : i + _BODY_BATCH]
+                bodies.update(self._fetch_bodies(batch, remaining()))
         except AppleMailError as exc:
             self._error = str(exc)
-            # Fall through: still yield whatever headers were collected.
             bodies = {}
+            if not selected:
+                # Nothing collected: raise so callers (e.g. the digest) report
+                # the real reason instead of silently showing an empty inbox.
+                raise
+            # Otherwise still yield the headers collected before the failure.
 
         self._items_total = len(selected)
         synced = 0
