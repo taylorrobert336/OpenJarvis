@@ -344,7 +344,7 @@ def _format_apple_mail(doc: Document) -> str:
     line = f'[exchange] From: {sender} — "{subject}" ({ago}{unread})'
     body = (doc.content or "").strip()
     if body and body != subject:
-        line += f"\n    Email text: {body[:500]}"
+        line += f"\n    Email text: {body[:1500]}"
     return line
 
 
@@ -504,7 +504,7 @@ class DigestCollectTool(BaseTool):
                 "required": ["sources"],
             },
             category="data",
-            timeout_seconds=150.0,
+            timeout_seconds=200.0,
         )
 
     def execute(self, **params: Any) -> ToolResult:
@@ -545,7 +545,7 @@ class DigestCollectTool(BaseTool):
                     continue
 
                 # Cap per-source to avoid overwhelming the LLM context
-                max_per_source = 15
+                max_per_source = 25 if source == "apple_mail" else 15
                 docs: List[Document] = []
 
                 sync_kwargs: Dict[str, Any] = {"since": sync_since}

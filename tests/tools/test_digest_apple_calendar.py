@@ -90,4 +90,4 @@ def test_digest_does_not_filter_calendar_by_last_modified():
 
 
 def test_digest_tool_allows_slow_mail():
-    assert DigestCollectTool().spec.timeout_seconds >= 120
+    assert DigestCollectTool().spec.timeout_seconds >= 170

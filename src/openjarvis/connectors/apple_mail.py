@@ -36,7 +36,7 @@ _BODY_BATCH = 5  # bodies per call
 _APPLESCRIPT_TIMEOUT = 50  # max seconds per call, enforced inside AppleScript
 _SUBPROCESS_TIMEOUT = 58  # max seconds per call, enforced by subprocess
 # The digest tool is allowed 150 s (see digest_collect), so stay well inside it.
-_TIME_BUDGET = 100.0
+_TIME_BUDGET = 140.0
 _MIN_CALL_SECONDS = 8  # do not start a Mail call with less time than this left
 _MIN_BODY_SECONDS = 20  # bodies are slow; skip them when less time than this
 _MAX_BODY_CHARS = 4000  # read from Mail
@@ -275,8 +275,8 @@ class AppleMailConnector(BaseConnector):
         account: str = "Exchange",
         mailbox: str = "Inbox",
         *,
-        max_messages: int = 25,
-        max_bodies: int = 15,
+        max_messages: int = 40,
+        max_bodies: int = 25,
         time_budget: float = _TIME_BUDGET,
     ) -> None:
         self._account = _validate_name("account", account)

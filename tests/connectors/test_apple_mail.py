@@ -299,9 +299,9 @@ def test_digest_labels_exchange_separately():
 
 def test_defaults_fit_the_digest_budget():
     conn = AppleMailConnector()
-    assert conn._max_messages == 25
-    assert conn._max_bodies == 15
-    assert conn._time_budget <= 120  # digest_collect allows 150 s
+    assert conn._max_messages == 40
+    assert conn._max_bodies == 25
+    assert conn._time_budget <= 170  # digest_collect allows 200 s
 
 
 def test_automatic_replies_and_responses_are_dropped(darwin, monkeypatch):
