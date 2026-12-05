@@ -35,11 +35,13 @@ def darwin(monkeypatch):
     monkeypatch.setattr(am.sys, "platform", "darwin")
 
 
-def _fake_mail(messages, calls):
+def _fake_mail(messages, calls, own=("robert@hope-ec.org",), name="Robert Taylor"):
     """Build a fake ``_run_osascript`` backed by an in-memory mailbox."""
 
     def run(script: str, timeout: float = 0) -> str:
         calls.append(script)
+        if "email addresses of acc" in script:
+            return FS.join([*own, f"name={name}", ""])
         if "date received" in script:
             s = int(re.search(r"set s to (\d+)", script).group(1))
             e = int(re.search(r"set e to (\d+)", script).group(1))
@@ -59,7 +61,7 @@ def _fake_mail(messages, calls):
         # body script
         ids = [int(x) for x in re.findall(r"\{\d+, (\d+)\}", script)]
         by_id = {m["id"]: m for m in messages}
-        return "".join(f"{i}{FS}{by_id[i]['body']}{RS}" for i in ids)
+        return "".join(f"{i}{FS}{by_id[i].get('body', '')}{RS}" for i in ids)
 
     return run
 
@@ -211,11 +213,12 @@ def test_time_budget_stops_fetching_and_returns_what_it_has(darwin, monkeypatch)
         return inner(script)
 
     monkeypatch.setattr(am, "_run_osascript", slow)
-    conn = AppleMailConnector(max_messages=100, max_bodies=0, time_budget=45)
+    conn = AppleMailConnector(max_messages=100, max_bodies=0, time_budget=65)
     docs = list(conn.sync())
-    # Two header calls fit in 45 s (25 each); a third would not.
+    # One own-address lookup plus two header calls (25 each) fit in 65 s;
+    # a third header call would not.
     assert len(docs) == 50
-    assert clock["t"] <= 45
+    assert clock["t"] <= 65
 
 
 def test_bodies_skipped_when_little_time_left(darwin, monkeypatch):
@@ -381,3 +384,51 @@ def test_digest_includes_email_text_and_unread_flag():
     # Subject-only fallback must not repeat the subject as "email text".
     doc.content = "Draw request"
     assert "Email text" not in _FORMATTERS["apple_mail"](doc)
+
+
+def test_own_mail_is_dropped_but_thread_replies_kept(darwin, monkeypatch):
+    msgs = [
+        {
+            "id": 5,
+            "age": 5,
+            "sender": "Robert Taylor <robert@hope-ec.org>",
+            "subject": "RE: Agreements",
+            "read": "false",
+        },
+        {
+            "id": 4,
+            "age": 30,
+            "sender": "Kim Williams <kim@example.org>",
+            "subject": "RE: Agreements",
+            "read": "true",
+        },
+        {
+            "id": 3,
+            "age": 60,
+            "sender": "Robert Taylor",
+            "subject": "FW: notes",
+            "read": "true",
+        },
+    ]
+    monkeypatch.setattr(am, "_run_osascript", _fake_mail(msgs, []))
+    docs = list(AppleMailConnector().sync())
+    assert [d.doc_id for d in docs] == ["apple_mail:4"]
+
+
+def test_own_address_lookup_failure_is_not_fatal(darwin, monkeypatch):
+    msgs = [
+        {"id": 2, "age": 5, "sender": "Kim <kim@example.org>", "subject": "Hi"},
+        {"id": 1, "age": 9, "sender": "Me <me@hope-ec.org>", "subject": "Mine"},
+    ]
+    inner = _fake_mail(msgs, [])
+
+    def run(script, timeout=0):
+        if "email addresses of acc" in script:
+            raise am.AppleMailError("nope")
+        return inner(script, timeout)
+
+    monkeypatch.setattr(am, "_run_osascript", run)
+    plain = list(AppleMailConnector().sync())
+    assert len(plain) == 2  # nothing known to filter
+    manual = list(AppleMailConnector(own_addresses=["ME@hope-ec.org"]).sync())
+    assert [d.doc_id for d in manual] == ["apple_mail:2"]

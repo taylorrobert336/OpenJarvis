@@ -25,7 +25,13 @@ _SECTION_PROMPTS = {
         "ask or fact from the email text. Group routine updates into one short "
         "sentence. Skip automatic replies and newsletters."
     ),
-    "calendar": "CALENDAR — Cover only provided upcoming events.",
+    "calendar": (
+        "CALENDAR — Cover only provided events. Go day by day: today first, "
+        "then tomorrow, then later days only briefly. Read timed events in "
+        "order with their times. Lines marked All-day / deadlines are not "
+        "timed events: mention them separately as deadlines or reminders, "
+        "with their own date, and never place them inside a day's schedule."
+    ),
     "health": "HEALTH — Describe only supported trends; omit raw measurements.",
     "world": "WORLD — Summarize only provided world items.",
     "music": "MUSIC — Summarize only provided listening information.",

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from openjarvis.connectors._stubs import Document
@@ -368,6 +368,64 @@ def _format_apple_calendar(doc: Document) -> str:
     return f"[calendar] {when} — {title}{suffix}"
 
 
+def _event_start(doc: Document) -> Optional[datetime]:
+    try:
+        start = datetime.fromisoformat(str((doc.metadata or {}).get("start", "")))
+    except ValueError:
+        return None
+    return start.replace(tzinfo=None) if start.tzinfo else start
+
+
+def _day_label(day: date, today: date) -> str:
+    delta = (day - today).days
+    if delta == 0:
+        return "Today"
+    if delta == 1:
+        return "Tomorrow"
+    return f"{day:%A}, {day:%B} {day.day}"
+
+
+def _format_apple_calendar_section(
+    docs: List[Document], now: Optional[datetime] = None
+) -> List[str]:
+    """Group Apple Calendar events by day; list all-day items as deadlines.
+
+    Timed events are sorted by start; all-day items (deadlines, holidays) go on
+    their own line per day so they are not read as part of the timed schedule.
+    """
+    today = (now or datetime.now()).date()
+    by_day: Dict[date, Dict[str, List[Any]]] = {}
+    undated: List[str] = []
+    for doc in docs:
+        start = _event_start(doc)
+        if start is None:
+            undated.append(_format_apple_calendar(doc))
+            continue
+        meta = doc.metadata or {}
+        extras = [x for x in (meta.get("calendar"), meta.get("location")) if x]
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        title = f"{doc.title or '(No title)'}{suffix}"
+        bucket = by_day.setdefault(start.date(), {"timed": [], "allday": []})
+        if meta.get("all_day"):
+            bucket["allday"].append(title)
+        else:
+            bucket["timed"].append((start, title))
+
+    lines: List[str] = []
+    for day in sorted(by_day):
+        bucket = by_day[day]
+        lines.append(f"[calendar] {_day_label(day, today)} ({day:%a %b} {day.day}):")
+        for start, title in sorted(bucket["timed"], key=lambda x: x[0]):
+            lines.append(f"  - {_format_time(start)} — {title}")
+        if bucket["allday"]:
+            lines.append(
+                "  - All-day / deadlines (not timed events): "
+                + "; ".join(bucket["allday"])
+            )
+    lines.extend(undated)
+    return lines
+
+
 # Map connector IDs to their formatting functions
 _FORMATTERS: Dict[str, Any] = {
     "oura": _format_oura,
@@ -587,6 +645,11 @@ class DigestCollectTool(BaseTool):
                 )
             else:
                 for source in section_sources:
+                    if source == "apple_calendar":
+                        section_lines.extend(
+                            _format_apple_calendar_section(collected_docs[source])
+                        )
+                        continue
                     for doc in collected_docs[source]:
                         section_lines.append(_format_doc(source, doc))
 

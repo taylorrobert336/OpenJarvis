@@ -131,6 +131,38 @@ return out
 """  # noqa: E501
 
 
+_OWN_ADDRESS_SCRIPT = """
+set fs to (character id 31)
+set out to ""
+with timeout of {timeout} seconds
+    tell application "Mail"
+        set acc to account "{account}"
+        repeat with a in (email addresses of acc)
+            set out to out & a & fs
+        end repeat
+        set out to out & "name=" & (full name of acc) & fs
+    end tell
+end timeout
+return out
+"""
+
+_ANGLE_ADDR = re.compile(r"<([^<>]+)>")
+
+
+def _sender_address(sender: str) -> str:
+    """Return the lower-cased email address inside a ``Name <addr>`` sender."""
+    m = _ANGLE_ADDR.search(sender)
+    if m:
+        return m.group(1).strip().lower()
+    sender = sender.strip().lower()
+    return sender if "@" in sender else ""
+
+
+def _sender_name(sender: str) -> str:
+    """Return the lower-cased display-name part of a sender string."""
+    return _ANGLE_ADDR.sub("", sender).strip().strip('"').lower()
+
+
 class AppleMailError(RuntimeError):
     """Raised when Mail.app cannot be queried."""
 
@@ -278,12 +310,14 @@ class AppleMailConnector(BaseConnector):
         max_messages: int = 40,
         max_bodies: int = 25,
         time_budget: float = _TIME_BUDGET,
+        own_addresses: Optional[List[str]] = None,
     ) -> None:
         self._account = _validate_name("account", account)
         self._mailbox = _validate_name("mailbox", mailbox)
         self._max_messages = max(1, max_messages)
         self._max_bodies = max(0, max_bodies)
         self._time_budget = max(float(_MIN_CALL_SECONDS), float(time_budget))
+        self._extra_own = {a.strip().lower() for a in (own_addresses or []) if a}
         self._items_synced = 0
         self._items_total = 0
         self._last_sync: Optional[datetime] = None
@@ -300,6 +334,36 @@ class AppleMailConnector(BaseConnector):
 
     def disconnect(self) -> None:
         self._cursor = None
+
+    def _own_identity(self, limit: float) -> Tuple[set, str]:
+        """Return (own addresses, own full name) for the account.
+
+        Never fatal: if Mail will not answer, only the manually configured
+        addresses are used and the name check is skipped.
+        """
+        addresses = set(self._extra_own)
+        name = ""
+        try:
+            script = _OWN_ADDRESS_SCRIPT.format(
+                account=self._account,
+                timeout=int(min(_APPLESCRIPT_TIMEOUT, max(limit, 1))),
+            )
+            raw = _run_osascript(script, timeout=max(limit, 1) + 4)
+        except (AppleMailError, ValueError):
+            return addresses, name
+        for part in raw.split(_FIELD_SEP):
+            part = part.strip()
+            if part.startswith("name="):
+                name = part[5:].strip().lower()
+            elif "@" in part:
+                addresses.add(part.lower())
+        return addresses, name
+
+    def _is_own(self, sender: str, addresses: set, name: str) -> bool:
+        addr = _sender_address(sender)
+        if addr:
+            return addr in addresses
+        return bool(name) and _sender_name(sender) == name
 
     def _fetch_headers(self, start: int, end: int, limit: float) -> List[dict]:
         script = _HEADER_SCRIPT.format(
@@ -355,6 +419,8 @@ class AppleMailConnector(BaseConnector):
             except ValueError:
                 last_seen_id = None
 
+        own_addresses, own_name = self._own_identity(min(remaining(), 15.0))
+
         # 1) Headers, in small chunks, newest first.
         selected: List[dict] = []
         pos = 1
@@ -376,6 +442,8 @@ class AppleMailConnector(BaseConnector):
                         break
                     if _NOISE_SUBJECT.search(row["subject"]):
                         continue  # automatic replies, accept/decline notices
+                    if self._is_own(row["sender"], own_addresses, own_name):
+                        continue  # the owner's own mail, read or unread
                     selected.append(row)
                     if len(selected) >= self._max_messages:
                         done = True
