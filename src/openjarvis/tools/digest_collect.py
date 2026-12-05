@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from openjarvis.connectors._stubs import Document
 from openjarvis.core.registry import ConnectorRegistry, ToolRegistry
@@ -34,7 +34,7 @@ _SECTION_ORDER: List[tuple] = [
             "github_notifications",
         },
     ),
-    ("CALENDAR", {"gcalendar"}),
+    ("CALENDAR", {"gcalendar", "apple_calendar"}),
     ("WORLD", {"weather", "hackernews", "news_rss"}),
     ("MUSIC", {"spotify", "apple_music"}),
 ]
@@ -336,11 +336,36 @@ def _format_news_rss(doc: Document) -> str:
 
 
 def _format_apple_mail(doc: Document) -> str:
-    """Format an Apple Mail (Exchange) email document."""
+    """Format an Apple Mail (Exchange) email, including a preview of its text."""
     sender = doc.author or "Unknown"
     subject = doc.title or "(no subject)"
     ago = _time_ago(doc.timestamp)
-    return f'[exchange] From: {sender} — "{subject}" ({ago})'
+    unread = ", unread" if doc.metadata.get("read") is False else ""
+    line = f'[exchange] From: {sender} — "{subject}" ({ago}{unread})'
+    body = (doc.content or "").strip()
+    if body and body != subject:
+        line += f"\n    Email text: {body[:500]}"
+    return line
+
+
+def _format_apple_calendar(doc: Document) -> str:
+    """Format an Apple Calendar event using its start time (not last-modified)."""
+    title = doc.title or "(No title)"
+    meta = doc.metadata or {}
+    start = None
+    try:
+        start = datetime.fromisoformat(str(meta.get("start", "")))
+    except ValueError:
+        pass
+    if meta.get("all_day"):
+        when = "All day"
+    elif start is not None:
+        when = f"{_format_date(start)}, {_format_time(start)}"
+    else:
+        when = _format_time(doc.timestamp)
+    extras = [x for x in (meta.get("calendar"), meta.get("location")) if x]
+    suffix = f" ({', '.join(extras)})" if extras else ""
+    return f"[calendar] {when} — {title}{suffix}"
 
 
 # Map connector IDs to their formatting functions
@@ -356,6 +381,7 @@ _FORMATTERS: Dict[str, Any] = {
     "whatsapp": _format_whatsapp,
     "outlook": _format_outlook,
     "apple_mail": _format_apple_mail,
+    "apple_calendar": _format_apple_calendar,
     "notion": _format_notion,
     "gcalendar": _format_gcalendar,
     "weather": _format_weather,
@@ -478,7 +504,7 @@ class DigestCollectTool(BaseTool):
                 "required": ["sources"],
             },
             category="data",
-            timeout_seconds=60.0,
+            timeout_seconds=150.0,
         )
 
     def execute(self, **params: Any) -> ToolResult:
@@ -502,7 +528,15 @@ class DigestCollectTool(BaseTool):
 
             try:
                 connector_cls = ConnectorRegistry.get(source)
-                connector = connector_cls()
+                ctor_kwargs: Dict[str, Any] = {}
+                sync_since: Optional[datetime] = since
+                if source == "apple_calendar":
+                    # Today and tomorrow only.  Its ``since`` filter compares the
+                    # last-edited time, not the event start, so it would drop
+                    # most upcoming meetings.
+                    ctor_kwargs = {"days_ahead": 2, "days_behind": 0}
+                    sync_since = None
+                connector = connector_cls(**ctor_kwargs)
 
                 if not connector.is_connected():
                     errors.append(
@@ -514,7 +548,7 @@ class DigestCollectTool(BaseTool):
                 max_per_source = 15
                 docs: List[Document] = []
 
-                sync_kwargs: Dict[str, Any] = {"since": since}
+                sync_kwargs: Dict[str, Any] = {"since": sync_since}
                 if unacted_only and source == "gmail":
                     sync_kwargs["query_extra"] = "is:unread"
 

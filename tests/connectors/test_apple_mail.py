@@ -44,7 +44,14 @@ def _fake_mail(messages, calls):
             s = int(re.search(r"set s to (\d+)", script).group(1))
             e = int(re.search(r"set e to (\d+)", script).group(1))
             rows = [
-                _header_row(i + 1, m["id"], m["age"], m["sender"], m["subject"])
+                _header_row(
+                    i + 1,
+                    m["id"],
+                    m["age"],
+                    m["sender"],
+                    m["subject"],
+                    read=m.get("read", "false"),
+                )
                 for i, m in enumerate(messages)
                 if s <= i + 1 <= e
             ]
@@ -288,3 +295,89 @@ def test_digest_labels_exchange_separately():
     line = _FORMATTERS["apple_mail"](doc)
     assert line.startswith("[exchange]")
     assert "Draw request" in line
+
+
+def test_defaults_fit_the_digest_budget():
+    conn = AppleMailConnector()
+    assert conn._max_messages == 25
+    assert conn._max_bodies == 15
+    assert conn._time_budget <= 120  # digest_collect allows 150 s
+
+
+def test_automatic_replies_and_responses_are_dropped(darwin, monkeypatch):
+    msgs = _msgs(5)
+    msgs[0]["subject"] = "Automatic reply: CSA Ft Smith"
+    msgs[1]["subject"] = "Accepted: CED Collaboration Meeting"
+    msgs[2]["subject"] = "[EXTERNAL SOURCE] Out of Office until Monday"
+    msgs[3]["subject"] = "Accepted offer for 12 Main St"  # real mail: keep
+    calls: list = []
+    monkeypatch.setattr(am, "_run_osascript", _fake_mail(msgs, calls))
+    docs = list(AppleMailConnector().sync())
+    assert [d.title for d in docs] == ["Accepted offer for 12 Main St", "Subject 4"]
+
+
+def test_external_tag_removed_from_title(darwin, monkeypatch):
+    msgs = _msgs(1)
+    msgs[0]["subject"] = "[EXTERNAL SOURCE] Draw request #7"
+    calls: list = []
+    monkeypatch.setattr(am, "_run_osascript", _fake_mail(msgs, calls))
+    (doc,) = list(AppleMailConnector().sync())
+    assert doc.title == "Draw request #7"
+    assert doc.metadata["external"] is True
+
+
+def test_unread_and_human_mail_get_bodies_first(darwin, monkeypatch):
+    msgs = _msgs(6)
+    for m in msgs:
+        m["read"] = "true"
+    msgs[4]["read"] = "false"  # unread, older
+    msgs[0]["sender"] = "No Reply <no-reply@vendor.com>"  # newest but automated
+    calls: list = []
+    monkeypatch.setattr(am, "_run_osascript", _fake_mail(msgs, calls))
+    docs = list(AppleMailConnector(max_bodies=2).sync())
+    with_body = [d.title for d in docs if d.content.startswith("Body")]
+    # Unread first, then the newest non-automated message; automated one last.
+    assert with_body == ["Subject 1", "Subject 4"]
+
+
+def test_body_cleaning_removes_quotes_banners_and_whitespace():
+    raw = (
+        "CAUTION: This email originated from outside the organization.\n"
+        "Hi Robert,\n\nCan you approve draw #7 by Friday?   Amount is $1.2M.\n\n"
+        "> quoted line\n"
+        "From: Someone <s@x.org>\nSent: Monday\nTo: Robert\nSubject: Re: Draw\n"
+        "old thread text that must disappear"
+    )
+    cleaned = am._clean_body(raw)
+    assert cleaned == "Hi Robert, Can you approve draw #7 by Friday? Amount is $1.2M."
+
+
+def test_body_cleaning_keeps_text_when_marker_is_first():
+    raw = "From: Jane <j@x.org>\nPlease see the attached closing checklist."
+    assert "closing checklist" in am._clean_body(raw)
+
+
+def test_body_cleaning_truncates_on_word_boundary():
+    out = am._clean_body("word " * 1000, limit=50)
+    assert len(out) <= 51 and out.endswith("…")
+
+
+def test_digest_includes_email_text_and_unread_flag():
+    from openjarvis.connectors._stubs import Document
+    from openjarvis.tools.digest_collect import _FORMATTERS
+
+    doc = Document(
+        doc_id="apple_mail:2",
+        source="apple_mail",
+        doc_type="email",
+        content="Please approve draw #7 by Friday.",
+        title="Draw request",
+        author="Jane <j@example.org>",
+        metadata={"read": False},
+    )
+    line = _FORMATTERS["apple_mail"](doc)
+    assert "unread" in line
+    assert "Please approve draw #7 by Friday." in line
+    # Subject-only fallback must not repeat the subject as "email text".
+    doc.content = "Draw request"
+    assert "Email text" not in _FORMATTERS["apple_mail"](doc)

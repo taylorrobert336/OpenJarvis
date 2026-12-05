@@ -35,11 +35,12 @@ _HEADER_CHUNK = 25  # messages per header call
 _BODY_BATCH = 5  # bodies per call
 _APPLESCRIPT_TIMEOUT = 50  # max seconds per call, enforced inside AppleScript
 _SUBPROCESS_TIMEOUT = 58  # max seconds per call, enforced by subprocess
-# The digest tool is killed after 60 s, so a whole sync must finish well before.
-_TIME_BUDGET = 45.0
+# The digest tool is allowed 150 s (see digest_collect), so stay well inside it.
+_TIME_BUDGET = 100.0
 _MIN_CALL_SECONDS = 8  # do not start a Mail call with less time than this left
 _MIN_BODY_SECONDS = 20  # bodies are slow; skip them when less time than this
-_MAX_BODY_CHARS = 4000
+_MAX_BODY_CHARS = 4000  # read from Mail
+_KEEP_BODY_CHARS = 1500  # kept after cleaning
 
 # Mailbox / account names are interpolated into AppleScript string literals.
 _SAFE_NAME = re.compile(r"^[^\"\\\x00-\x1f]+$")
@@ -47,6 +48,35 @@ _SAFE_NAME = re.compile(r"^[^\"\\\x00-\x1f]+$")
 # Subjects that look like one-time codes are skipped rather than stored.
 _CODE_SUBJECT = re.compile(
     r"(verification|security|one[- ]time|login|sign[- ]in|passcode).{0,30}code",
+    re.IGNORECASE,
+)
+
+# Automatic replies and calendar responses carry no information worth a briefing.
+_NOISE_SUBJECT = re.compile(
+    r"^\s*(\[external[^\]]*\]\s*)?("
+    r"(automatic reply|auto[- ]?reply|out of office)\b"
+    r"|(accepted|declined|tentative|canceled|cancelled)\s*:"
+    r")",
+    re.IGNORECASE,
+)
+_NOREPLY_SENDER = re.compile(
+    r"no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?@|mailer-daemon",
+    re.IGNORECASE,
+)
+_EXTERNAL_TAG = re.compile(r"\[\s*external[^\]]*\]\s*", re.IGNORECASE)
+
+# Where quoted reply history starts; everything after it is dropped.
+_QUOTE_MARKERS = re.compile(
+    r"(^-{2,}\s*original message\s*-{2,}"
+    r"|^on .{5,120} wrote:\s*$"
+    r"|^from:\s.{3,}$"
+    r"|^_{10,}\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Banners that email gateways prepend; they say nothing about the message.
+_BANNER_LINE = re.compile(
+    r"(originated from outside|do not click links|\[external source\]"
+    r"|you don't often get email from|learn why this is important)",
     re.IGNORECASE,
 )
 
@@ -138,6 +168,36 @@ def _run_osascript(script: str, timeout: float = _SUBPROCESS_TIMEOUT) -> str:
     return proc.stdout.rstrip("\n")
 
 
+def _clean_subject(subject: str) -> str:
+    """Drop gateway tags such as ``[EXTERNAL SOURCE]`` from a subject."""
+    return _EXTERNAL_TAG.sub("", subject).strip() or "(no subject)"
+
+
+def _clean_body(text: str, limit: int = _KEEP_BODY_CHARS) -> str:
+    """Reduce an email body to its new content.
+
+    Removes gateway banners, quoted reply history and ``>`` quote lines, then
+    collapses whitespace and truncates at a word boundary.
+    """
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [
+        ln
+        for ln in text.split("\n")
+        if not ln.lstrip().startswith(">") and not _BANNER_LINE.search(ln)
+    ]
+    text = "\n".join(lines)
+    match = _QUOTE_MARKERS.search(text)
+    # A marker right at the top means there is no new text above it; keep all.
+    if match and match.start() > 40:
+        text = text[: match.start()]
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + "…"
+    return text
+
+
 def _parse_timestamp(raw: str) -> datetime:
     """Parse Mail's local ISO timestamp (no tz) into an aware datetime."""
     try:
@@ -216,7 +276,7 @@ class AppleMailConnector(BaseConnector):
         mailbox: str = "Inbox",
         *,
         max_messages: int = 25,
-        max_bodies: int = 5,
+        max_bodies: int = 15,
         time_budget: float = _TIME_BUDGET,
     ) -> None:
         self._account = _validate_name("account", account)
@@ -314,6 +374,8 @@ class AppleMailConnector(BaseConnector):
                     if since_utc is not None and row["received"] < since_utc:
                         done = True
                         break
+                    if _NOISE_SUBJECT.search(row["subject"]):
+                        continue  # automatic replies, accept/decline notices
                     selected.append(row)
                     if len(selected) >= self._max_messages:
                         done = True
@@ -322,11 +384,21 @@ class AppleMailConnector(BaseConnector):
 
             # 2) Bodies for the newest few, in small batches.
             bodies: dict = {}
+            # Bodies are slow, so spend them on mail most likely to matter:
+            # unread first, then people over automated senders, then newest.
+            ranked = sorted(
+                enumerate(selected),
+                key=lambda ir: (
+                    ir[1]["read"],
+                    bool(_NOREPLY_SENDER.search(ir[1]["sender"])),
+                    ir[0],
+                ),
+            )
             body_rows = [
                 (r["pos"], r["id"])
-                for r in selected[: self._max_bodies]
+                for _, r in ranked
                 if not _CODE_SUBJECT.search(r["subject"])
-            ]
+            ][: self._max_bodies]
             for i in range(0, len(body_rows), _BODY_BATCH):
                 if remaining() < _MIN_BODY_SECONDS:
                     break  # out of time: the rest are indexed by subject only
@@ -347,8 +419,9 @@ class AppleMailConnector(BaseConnector):
         for row in selected:
             if _CODE_SUBJECT.search(row["subject"]):
                 continue
-            body = bodies.get(row["id"], "")
-            content = body or row["subject"]
+            title = _clean_subject(row["subject"])
+            body = _clean_body(bodies.get(row["id"], ""))
+            content = body or title
             max_id = max(max_id, row["id"])
             synced += 1
             yield Document(
@@ -356,13 +429,14 @@ class AppleMailConnector(BaseConnector):
                 source="apple_mail",
                 doc_type="email",
                 content=content,
-                title=row["subject"],
+                title=title,
                 author=row["sender"],
                 timestamp=row["received"],
                 metadata={
                     "account": self._account,
                     "mailbox": self._mailbox,
                     "read": row["read"],
+                    "external": bool(_EXTERNAL_TAG.search(row["subject"])),
                 },
             )
 

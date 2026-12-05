@@ -18,7 +18,13 @@ from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall
 
 _SECTION_PROMPTS = {
-    "messages": "MESSAGES — Prioritize provided messages or tasks needing action.",
+    "messages": (
+        "MESSAGES — Lead with emails or tasks that need a reply or decision "
+        "(a direct question, a deadline, a dollar amount, a requested document "
+        "or approval). For each, name the sender, the subject, and the specific "
+        "ask or fact from the email text. Group routine updates into one short "
+        "sentence. Skip automatic replies and newsletters."
+    ),
     "calendar": "CALENDAR — Cover only provided upcoming events.",
     "health": "HEALTH — Describe only supported trends; omit raw measurements.",
     "world": "WORLD — Summarize only provided world items.",
@@ -94,7 +100,7 @@ class MorningDigestAgent(ToolUsingAgent):
             "- NEVER invent personal context or claim, offer, or suggest actions.\n"
             "- Acknowledge every source that returned data, even briefly.\n"
             "- No markdown, emojis, bullets, or headers.\n"
-            "- STRICT LIMIT: 200 words. Be concise."
+            "- STRICT LIMIT: 300 words. Be concise."
         )
 
     def _resolve_sources(self) -> List[str]:
